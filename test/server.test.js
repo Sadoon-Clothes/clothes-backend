@@ -90,6 +90,20 @@ test('protects catalog changes and publishes reviews without exposing email', as
   const session = await fetch(`${baseUrl}/admin/session`, { headers: authorization })
   assert.equal(session.status, 200)
 
+  const unauthorizedImageUpload = await fetch(`${baseUrl}/images`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'image/webp' },
+    body: Buffer.from('not-an-image'),
+  })
+  assert.equal(unauthorizedImageUpload.status, 401)
+
+  const imageUploadWithoutToken = await fetch(`${baseUrl}/images`, {
+    method: 'POST',
+    headers: { ...authorization, 'Content-Type': 'image/webp' },
+    body: Buffer.from('not-an-image'),
+  })
+  assert.equal(imageUploadWithoutToken.status, 503)
+
   const currentCatalog = await fetch(`${baseUrl}/store`).then((response) => response.json())
   const update = await fetch(`${baseUrl}/store`, {
     method: 'PUT',

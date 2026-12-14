@@ -12,6 +12,8 @@ Review emails are kept in `data/privateReviews.json` locally; only the reviewer'
 
 The API listens on port 3001. `GET /api/store` is public. Catalog updates and deletes require the admin password as a bearer token. Public review submissions are rate limited.
 
+`POST /api/images` accepts an authenticated WebP image up to 3 MiB and stores it in the `pics/` directory of the configured GitHub data repository. It returns a public image URL for the Flutter manager to insert into the catalog.
+
 ## Vercel deployment
 
 The `api/index.js` function and `vercel.json` rewrites expose the API routes on Vercel without starting a long-running HTTP server. The public catalog is read directly from the configured GitHub data repository when `GITHUB_TOKEN` is absent. Set these Vercel environment variables to enable management and public review submissions:
