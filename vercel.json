@@ -1,0 +1,21 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "rewrites": [
+    {
+      "source": "/api/health",
+      "destination": "/api/index?route=health"
+    },
+    {
+      "source": "/api/store",
+      "destination": "/api/index?route=store"
+    },
+    {
+      "source": "/api/admin/session",
+      "destination": "/api/index?route=admin/session"
+    },
+    {
+      "source": "/api/reviews",
+      "destination": "/api/index?route=reviews"
+    }
+  ]
+}

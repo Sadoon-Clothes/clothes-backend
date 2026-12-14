@@ -2,7 +2,7 @@
 
 The API reads and updates the catalog JSON and accepts public product reviews. Without `GITHUB_TOKEN`, it edits the local `STORE_DATA_FILE`. When `GITHUB_TOKEN` is configured on the backend, catalog edits and reviews are committed to the configured GitHub data repository. The token must have contents read/write access to that repository and must never be placed in Flutter or website code.
 
-Review emails are kept in `data/privateReviews.json`; only the reviewer's name and review are written to the public catalog.
+Review emails are kept in `data/privateReviews.json` locally; only the reviewer's name and review are written to the public catalog. Vercel uses `/tmp/privateReviews.json`, which is temporary and is not durable storage.
 
 ## Local development
 
@@ -12,4 +12,13 @@ Review emails are kept in `data/privateReviews.json`; only the reviewer's name a
 
 The API listens on port 3001. `GET /api/store` is public. Catalog updates and deletes require the admin password as a bearer token. Public review submissions are rate limited.
 
-For production, deploy this API over HTTPS, configure `ADMIN_PASSWORD`, `GITHUB_TOKEN`, `GITHUB_REPOSITORY`, `GITHUB_BRANCH`, and `CORS_ORIGINS`, and use persistent storage for private review emails. Never commit `.env` or private review data.
+## Vercel deployment
+
+The `api/index.js` function and `vercel.json` rewrites expose the API routes on Vercel without starting a long-running HTTP server. The public catalog is read directly from the configured GitHub data repository when `GITHUB_TOKEN` is absent. Set these Vercel environment variables to enable management and public review submissions:
+
+- `ADMIN_PASSWORD`: unique password with at least 16 characters.
+- `GITHUB_TOKEN`: backend-only token with contents read/write access to the data repository.
+- `GITHUB_REPOSITORY`, `GITHUB_BRANCH`, and `GITHUB_FILE_PATH` if the defaults do not match the data repository.
+- `CORS_ORIGINS`: optional comma-separated website origins; if unset on Vercel, the API allows cross-origin requests. No cookies are used, and admin writes still require the password.
+
+Vercel's `/tmp` storage is ephemeral. Use a durable private database or storage service if review email addresses need to be retained. Never commit `.env`, GitHub tokens, admin passwords, or private review data.

@@ -8,17 +8,29 @@ const backendDirectory = dirname(fileURLToPath(import.meta.url))
 const port = Number(process.env.PORT || 3001)
 const adminPassword = process.env.ADMIN_PASSWORD
 const storeFile = resolve(backendDirectory, process.env.STORE_DATA_FILE || '../../clothes-data/storeData.json')
-const privateReviewFile = resolve(backendDirectory, process.env.PRIVATE_REVIEW_DATA_FILE || './data/privateReviews.json')
+const privateReviewFile = resolve(
+  backendDirectory,
+  process.env.PRIVATE_REVIEW_DATA_FILE || (process.env.VERCEL ? '/tmp/privateReviews.json' : './data/privateReviews.json'),
+)
 const githubToken = process.env.GITHUB_TOKEN
 const githubRepository = process.env.GITHUB_REPOSITORY || 'Sadoon-Clothes/Sadoon-Data-Content'
 const githubBranch = process.env.GITHUB_BRANCH || 'main'
 const githubFilePath = process.env.GITHUB_FILE_PATH || 'storeData.json'
-const allowedOrigins = new Set((process.env.CORS_ORIGINS || '').split(',').map((origin) => origin.trim()).filter(Boolean))
+const allowedOrigins = new Set(
+  (process.env.CORS_ORIGINS || (process.env.VERCEL ? '*' : ''))
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean),
+)
 const reviewLimitWindowMs = 10 * 60 * 1000
 const reviewLimitCount = 5
 const reviewRequests = new Map()
 
 let writeQueue = Promise.resolve()
+
+function isAdminConfigured() {
+  return Boolean(adminPassword && adminPassword.length >= 16 && adminPassword !== 'replace-with-a-long-random-password')
+}
 
 function sendJson(response, status, value) {
   response.writeHead(status, {
@@ -29,7 +41,7 @@ function sendJson(response, status, value) {
 }
 
 function isAllowedOrigin(origin) {
-  if (!origin || allowedOrigins.has(origin)) return true
+  if (!origin || allowedOrigins.has('*') || allowedOrigins.has(origin)) return true
   if (process.env.NODE_ENV === 'production') return false
 
   try {
@@ -44,7 +56,7 @@ function applyCors(request, response) {
   const origin = request.headers.origin
   if (!isAllowedOrigin(origin)) return false
   if (origin) {
-    response.setHeader('Access-Control-Allow-Origin', origin)
+    response.setHeader('Access-Control-Allow-Origin', allowedOrigins.has('*') ? '*' : origin)
     response.setHeader('Vary', 'Origin')
   }
   response.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS')
@@ -87,6 +99,15 @@ function githubFileUrl() {
   return `https://api.github.com/repos/${owner}/${repository}/contents/${githubFilePath.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(githubBranch)}`
 }
 
+function githubRawFileUrl() {
+  const [owner, repository] = githubRepository.split('/')
+  if (!owner || !repository || githubRepository.split('/').length !== 2) {
+    throw new Error('GITHUB_REPOSITORY must use the owner/repository format.')
+  }
+  const path = githubFilePath.split('/').map(encodeURIComponent).join('/')
+  return `https://raw.githubusercontent.com/${owner}/${repository}/${encodeURIComponent(githubBranch)}/${path}`
+}
+
 function githubHeaders() {
   return {
     Accept: 'application/vnd.github+json',
@@ -97,7 +118,17 @@ function githubHeaders() {
 }
 
 async function readCatalog() {
-  if (!githubToken) return readJsonFile(storeFile)
+  if (!githubToken && !process.env.VERCEL) return readJsonFile(storeFile)
+
+  if (process.env.VERCEL && !githubToken) {
+    const response = await fetch(githubRawFileUrl(), { cache: 'no-store' })
+    if (!response.ok) {
+      const error = new Error(`github_catalog_read_failed_${response.status}`)
+      error.status = 502
+      throw error
+    }
+    return response.json()
+  }
 
   const response = await fetch(githubFileUrl(), { headers: githubHeaders() })
   if (!response.ok) {
@@ -111,6 +142,11 @@ async function readCatalog() {
 
 async function writeCatalog(catalog, message) {
   if (!githubToken) {
+    if (process.env.VERCEL) {
+      const error = new Error('github_write_token_not_configured')
+      error.status = 503
+      throw error
+    }
     await writeJsonFile(storeFile, catalog)
     return
   }
@@ -165,6 +201,7 @@ function isValidCatalog(catalog) {
 }
 
 function hasAdminAccess(request) {
+  if (!isAdminConfigured()) return false
   const authorization = request.headers.authorization || ''
   const token = authorization.startsWith('Bearer ') ? authorization.slice(7) : ''
   const actual = Buffer.from(token)
@@ -219,15 +256,25 @@ async function handleRequest(request, response) {
   }
 
   const url = new URL(request.url, 'http://localhost')
-  if (request.method === 'GET' && url.pathname === '/api/health') {
-    sendJson(response, 200, { ok: true })
+  const route = url.searchParams.get('route')
+  const pathname = route ? `/api/${route}` : url.pathname
+  if (request.method === 'GET' && pathname === '/api/health') {
+    sendJson(response, 200, {
+      ok: true,
+      adminConfigured: isAdminConfigured(),
+      githubWriteEnabled: Boolean(githubToken),
+    })
     return
   }
-  if (request.method === 'GET' && url.pathname === '/api/store') {
+  if (request.method === 'GET' && pathname === '/api/store') {
     sendJson(response, 200, await readCatalog())
     return
   }
-  if (request.method === 'GET' && url.pathname === '/api/admin/session') {
+  if (request.method === 'GET' && pathname === '/api/admin/session') {
+    if (!isAdminConfigured()) {
+      sendJson(response, 503, { error: 'admin_password_not_configured' })
+      return
+    }
     if (!hasAdminAccess(request)) {
       sendJson(response, 401, { error: 'admin_password_invalid' })
       return
@@ -235,7 +282,11 @@ async function handleRequest(request, response) {
     sendJson(response, 200, { ok: true })
     return
   }
-  if (request.method === 'PUT' && url.pathname === '/api/store') {
+  if (request.method === 'PUT' && pathname === '/api/store') {
+    if (!isAdminConfigured()) {
+      sendJson(response, 503, { error: 'admin_password_not_configured' })
+      return
+    }
     if (!hasAdminAccess(request)) {
       sendJson(response, 401, { error: 'admin_password_invalid' })
       return
@@ -249,7 +300,7 @@ async function handleRequest(request, response) {
     sendJson(response, 200, { ok: true })
     return
   }
-  if (request.method === 'POST' && url.pathname === '/api/reviews') {
+  if (request.method === 'POST' && pathname === '/api/reviews') {
     if (!checkReviewRateLimit(request)) {
       sendJson(response, 429, { error: 'review_rate_limit' })
       return
@@ -257,6 +308,10 @@ async function handleRequest(request, response) {
     const input = await readJsonBody(request)
     if (!validateReviewInput(input)) {
       sendJson(response, 400, { error: 'invalid_review' })
+      return
+    }
+    if (process.env.VERCEL && !githubToken) {
+      sendJson(response, 503, { error: 'github_write_token_not_configured' })
       return
     }
 
@@ -295,22 +350,26 @@ async function handleRequest(request, response) {
   sendJson(response, 404, { error: 'not_found' })
 }
 
-if (!adminPassword || adminPassword.length < 16 || adminPassword === 'replace-with-a-long-random-password') {
-  throw new Error('Set ADMIN_PASSWORD to a unique password with at least 16 characters in .env.')
-}
+export { handleRequest }
 
-const server = createServer((request, response) => {
-  handleRequest(request, response).catch((error) => {
-    console.error('API request failed:', error)
-    if (!response.headersSent) {
-      sendJson(response, error.status || 500, { error: error.status ? error.message : 'internal_server_error' })
-    } else {
-      response.destroy(error)
-    }
+if (!process.env.VERCEL) {
+  if (!isAdminConfigured()) {
+    throw new Error('Set ADMIN_PASSWORD to a unique password with at least 16 characters in .env.')
+  }
+
+  const server = createServer((request, response) => {
+    handleRequest(request, response).catch((error) => {
+      console.error('API request failed:', error)
+      if (!response.headersSent) {
+        sendJson(response, error.status || 500, { error: error.status ? error.message : 'internal_server_error' })
+      } else {
+        response.destroy(error)
+      }
+    })
   })
-})
 
-server.listen(port, () => {
-  console.log(`Store API listening on http://localhost:${port}`)
-  console.log(`Catalog file: ${storeFile}`)
-})
+  server.listen(port, () => {
+    console.log(`Store API listening on http://localhost:${port}`)
+    console.log(`Catalog file: ${storeFile}`)
+  })
+}

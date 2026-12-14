@@ -75,6 +75,14 @@ after(async () => {
 })
 
 test('protects catalog changes and publishes reviews without exposing email', async () => {
+  const vercelHealth = await fetch(`${baseUrl}/index?route=health`)
+  assert.equal(vercelHealth.status, 200)
+  assert.deepEqual(await vercelHealth.json(), {
+    ok: true,
+    adminConfigured: true,
+    githubWriteEnabled: false,
+  })
+
   const unauthorized = await fetch(`${baseUrl}/admin/session`)
   assert.equal(unauthorized.status, 401)
 
