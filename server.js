@@ -1,0 +1,316 @@
+import { createServer } from 'node:http'
+import { timingSafeEqual } from 'node:crypto'
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { dirname, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
+
+const backendDirectory = dirname(fileURLToPath(import.meta.url))
+const port = Number(process.env.PORT || 3001)
+const adminPassword = process.env.ADMIN_PASSWORD
+const storeFile = resolve(backendDirectory, process.env.STORE_DATA_FILE || '../../clothes-data/storeData.json')
+const privateReviewFile = resolve(backendDirectory, process.env.PRIVATE_REVIEW_DATA_FILE || './data/privateReviews.json')
+const githubToken = process.env.GITHUB_TOKEN
+const githubRepository = process.env.GITHUB_REPOSITORY || 'Sadoon-Clothes/Sadoon-Data-Content'
+const githubBranch = process.env.GITHUB_BRANCH || 'main'
+const githubFilePath = process.env.GITHUB_FILE_PATH || 'storeData.json'
+const allowedOrigins = new Set((process.env.CORS_ORIGINS || '').split(',').map((origin) => origin.trim()).filter(Boolean))
+const reviewLimitWindowMs = 10 * 60 * 1000
+const reviewLimitCount = 5
+const reviewRequests = new Map()
+
+let writeQueue = Promise.resolve()
+
+function sendJson(response, status, value) {
+  response.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+  })
+  response.end(JSON.stringify(value))
+}
+
+function isAllowedOrigin(origin) {
+  if (!origin || allowedOrigins.has(origin)) return true
+  if (process.env.NODE_ENV === 'production') return false
+
+  try {
+    const { hostname, protocol } = new URL(origin)
+    return protocol === 'http:' && ['localhost', '127.0.0.1'].includes(hostname)
+  } catch {
+    return false
+  }
+}
+
+function applyCors(request, response) {
+  const origin = request.headers.origin
+  if (!isAllowedOrigin(origin)) return false
+  if (origin) {
+    response.setHeader('Access-Control-Allow-Origin', origin)
+    response.setHeader('Vary', 'Origin')
+  }
+  response.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, OPTIONS')
+  response.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization')
+  return true
+}
+
+async function readJsonBody(request) {
+  const chunks = []
+  let size = 0
+
+  for await (const chunk of request) {
+    size += chunk.length
+    if (size > 1024 * 1024) {
+      const error = new Error('request_body_too_large')
+      error.status = 413
+      throw error
+    }
+    chunks.push(chunk)
+  }
+
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  } catch {
+    const error = new Error('invalid_json')
+    error.status = 400
+    throw error
+  }
+}
+
+async function readJsonFile(path) {
+  return JSON.parse(await readFile(path, 'utf8'))
+}
+
+function githubFileUrl() {
+  const [owner, repository] = githubRepository.split('/')
+  if (!owner || !repository || githubRepository.split('/').length !== 2) {
+    throw new Error('GITHUB_REPOSITORY must use the owner/repository format.')
+  }
+  return `https://api.github.com/repos/${owner}/${repository}/contents/${githubFilePath.split('/').map(encodeURIComponent).join('/')}?ref=${encodeURIComponent(githubBranch)}`
+}
+
+function githubHeaders() {
+  return {
+    Accept: 'application/vnd.github+json',
+    Authorization: `Bearer ${githubToken}`,
+    'X-GitHub-Api-Version': '2022-11-28',
+    'User-Agent': 'sadoon-store-api',
+  }
+}
+
+async function readCatalog() {
+  if (!githubToken) return readJsonFile(storeFile)
+
+  const response = await fetch(githubFileUrl(), { headers: githubHeaders() })
+  if (!response.ok) {
+    const error = new Error(`github_catalog_read_failed_${response.status}`)
+    error.status = 502
+    throw error
+  }
+  const file = await response.json()
+  return JSON.parse(Buffer.from(file.content.replace(/\s/g, ''), 'base64').toString('utf8'))
+}
+
+async function writeCatalog(catalog, message) {
+  if (!githubToken) {
+    await writeJsonFile(storeFile, catalog)
+    return
+  }
+
+  const fileResponse = await fetch(githubFileUrl(), { headers: githubHeaders() })
+  if (!fileResponse.ok) {
+    const error = new Error(`github_catalog_read_failed_${fileResponse.status}`)
+    error.status = 502
+    throw error
+  }
+  const currentFile = await fileResponse.json()
+  const [owner, repository] = githubRepository.split('/')
+  const url = `https://api.github.com/repos/${owner}/${repository}/contents/${githubFilePath.split('/').map(encodeURIComponent).join('/')}`
+  const updateResponse = await fetch(url, {
+    method: 'PUT',
+    headers: { ...githubHeaders(), 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      message,
+      content: Buffer.from(`${JSON.stringify(catalog, null, 2)}\n`).toString('base64'),
+      sha: currentFile.sha,
+      branch: githubBranch,
+    }),
+  })
+  if (!updateResponse.ok) {
+    const error = new Error(`github_catalog_write_failed_${updateResponse.status}`)
+    error.status = updateResponse.status === 409 ? 409 : 502
+    throw error
+  }
+}
+
+async function writeJsonFile(path, value) {
+  await mkdir(dirname(path), { recursive: true })
+  const temporaryPath = `${path}.${process.pid}.tmp`
+  await writeFile(temporaryPath, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
+  await rename(temporaryPath, path)
+}
+
+function serializeWrite(operation) {
+  const result = writeQueue.then(operation)
+  writeQueue = result.then(() => undefined, () => undefined)
+  return result
+}
+
+function isValidCatalog(catalog) {
+  const collections = ['banners', 'categories', 'subcategories', 'brands', 'products', 'offers', 'reviews']
+  return catalog !== null
+    && typeof catalog === 'object'
+    && catalog.store !== null
+    && typeof catalog.store === 'object'
+    && collections.every((key) => Array.isArray(catalog[key]))
+    && catalog.reviews.every((review) => review && typeof review === 'object' && !Object.hasOwn(review, 'email'))
+}
+
+function hasAdminAccess(request) {
+  const authorization = request.headers.authorization || ''
+  const token = authorization.startsWith('Bearer ') ? authorization.slice(7) : ''
+  const actual = Buffer.from(token)
+  const expected = Buffer.from(adminPassword || '')
+  return expected.length > 0 && actual.length === expected.length && timingSafeEqual(actual, expected)
+}
+
+function checkReviewRateLimit(request) {
+  const ip = request.socket.remoteAddress || 'unknown'
+  const now = Date.now()
+  const entry = reviewRequests.get(ip)
+  if (!entry || now - entry.startedAt >= reviewLimitWindowMs) {
+    reviewRequests.set(ip, { startedAt: now, count: 1 })
+    return true
+  }
+  if (entry.count >= reviewLimitCount) return false
+  entry.count += 1
+  return true
+}
+
+function validateReviewInput(input) {
+  if (!input || typeof input !== 'object') return false
+  const validEmail = typeof input.email === 'string' && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(input.email.trim())
+  return validEmail
+    && typeof input.name === 'string' && input.name.trim().length > 0 && input.name.trim().length <= 80
+    && Number.isInteger(input.productId)
+    && Number.isInteger(input.rating) && input.rating >= 1 && input.rating <= 5
+    && typeof input.title === 'string' && input.title.trim().length > 0 && input.title.trim().length <= 120
+    && typeof input.comment === 'string' && input.comment.trim().length >= 5 && input.comment.trim().length <= 2000
+}
+
+async function savePrivateReview(reviewId, email) {
+  let entries = []
+  try {
+    entries = await readJsonFile(privateReviewFile)
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+  }
+  entries.push({ reviewId, email: email.trim().toLowerCase(), receivedAt: new Date().toISOString() })
+  await writeJsonFile(privateReviewFile, entries)
+}
+
+async function handleRequest(request, response) {
+  if (!applyCors(request, response)) {
+    sendJson(response, 403, { error: 'origin_not_allowed' })
+    return
+  }
+  if (request.method === 'OPTIONS') {
+    response.writeHead(204)
+    response.end()
+    return
+  }
+
+  const url = new URL(request.url, 'http://localhost')
+  if (request.method === 'GET' && url.pathname === '/api/health') {
+    sendJson(response, 200, { ok: true })
+    return
+  }
+  if (request.method === 'GET' && url.pathname === '/api/store') {
+    sendJson(response, 200, await readCatalog())
+    return
+  }
+  if (request.method === 'GET' && url.pathname === '/api/admin/session') {
+    if (!hasAdminAccess(request)) {
+      sendJson(response, 401, { error: 'admin_password_invalid' })
+      return
+    }
+    sendJson(response, 200, { ok: true })
+    return
+  }
+  if (request.method === 'PUT' && url.pathname === '/api/store') {
+    if (!hasAdminAccess(request)) {
+      sendJson(response, 401, { error: 'admin_password_invalid' })
+      return
+    }
+    const catalog = await readJsonBody(request)
+    if (!isValidCatalog(catalog)) {
+      sendJson(response, 400, { error: 'invalid_catalog' })
+      return
+    }
+    await serializeWrite(() => writeCatalog(catalog, 'Update store catalog'))
+    sendJson(response, 200, { ok: true })
+    return
+  }
+  if (request.method === 'POST' && url.pathname === '/api/reviews') {
+    if (!checkReviewRateLimit(request)) {
+      sendJson(response, 429, { error: 'review_rate_limit' })
+      return
+    }
+    const input = await readJsonBody(request)
+    if (!validateReviewInput(input)) {
+      sendJson(response, 400, { error: 'invalid_review' })
+      return
+    }
+
+    const result = await serializeWrite(async () => {
+      const catalog = await readCatalog()
+      const product = catalog.products.find((item) => item.id === input.productId)
+      if (!product) {
+        const error = new Error('product_not_found')
+        error.status = 404
+        throw error
+      }
+
+      const review = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        productId: input.productId,
+        userName: input.name.trim(),
+        rating: input.rating,
+        title: input.title.trim(),
+        comment: input.comment.trim(),
+        date: new Date().toISOString().slice(0, 10),
+      }
+      const reviewCount = Number(product.reviewCount) || 0
+      const currentRating = Number(product.rating) || 0
+      product.reviewCount = reviewCount + 1
+      product.rating = Number(((currentRating * reviewCount + review.rating) / product.reviewCount).toFixed(1))
+      catalog.reviews.push(review)
+
+      await savePrivateReview(review.id, input.email)
+      await writeCatalog(catalog, `Add review for ${product.slug}`)
+      return { review, product: { id: product.id, rating: product.rating, reviewCount: product.reviewCount } }
+    })
+    sendJson(response, 201, result)
+    return
+  }
+
+  sendJson(response, 404, { error: 'not_found' })
+}
+
+if (!adminPassword || adminPassword.length < 16 || adminPassword === 'replace-with-a-long-random-password') {
+  throw new Error('Set ADMIN_PASSWORD to a unique password with at least 16 characters in .env.')
+}
+
+const server = createServer((request, response) => {
+  handleRequest(request, response).catch((error) => {
+    console.error('API request failed:', error)
+    if (!response.headersSent) {
+      sendJson(response, error.status || 500, { error: error.status ? error.message : 'internal_server_error' })
+    } else {
+      response.destroy(error)
+    }
+  })
+})
+
+server.listen(port, () => {
+  console.log(`Store API listening on http://localhost:${port}`)
+  console.log(`Catalog file: ${storeFile}`)
+})
