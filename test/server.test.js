@@ -55,7 +55,7 @@ before(async () => {
     CORS_ORIGINS: 'http://localhost:5173',
     GITHUB_TOKEN: '',
   }
-  serverProcess = spawn(process.execPath, ['server.js'], {
+  serverProcess = spawn(process.execPath, ['lib/server.js'], {
     cwd: backendDirectory,
     env: environment,
     stdio: ['ignore', 'ignore', 'pipe'],
