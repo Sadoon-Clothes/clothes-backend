@@ -22,5 +22,6 @@ The `api/index.js` function and `vercel.json` rewrites expose the API routes on 
 - `GITHUB_TOKEN`: backend-only token with contents read/write access to the data repository.
 - `GITHUB_REPOSITORY`, `GITHUB_BRANCH`, and `GITHUB_FILE_PATH` if the defaults do not match the data repository.
 - `CORS_ORIGINS`: optional comma-separated website origins; if unset on Vercel, the API allows cross-origin requests. No cookies are used, and admin writes still require the password.
+- `PUBLIC_API_BASE_URL`: public base URL of this API, defaulting to `https://clothes-backend-three.vercel.app/api`. Set it to `http://localhost:3001/api` for local image previews. Uploaded images stay in the private GitHub repository and are streamed through the API.
 
 Vercel's `/tmp` storage is ephemeral. Use a durable private database or storage service if review email addresses need to be retained. Never commit `.env`, GitHub tokens, admin passwords, or private review data.
