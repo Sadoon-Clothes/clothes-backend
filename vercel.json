@@ -10,6 +10,14 @@
       "destination": "/api/index?route=store"
     },
     {
+      "source": "/api/analytics/visit",
+      "destination": "/api/index?route=analytics/visit"
+    },
+    {
+      "source": "/api/analytics",
+      "destination": "/api/index?route=analytics"
+    },
+    {
       "source": "/api/images",
       "destination": "/api/index?route=images"
     },

@@ -12,6 +12,8 @@ Review emails are kept in `data/privateReviews.json` locally; only the reviewer'
 
 The API listens on port 3001. `GET /api/store` is public. Catalog updates and deletes require the admin password as a bearer token. Public review submissions are rate limited.
 
+`POST /api/analytics/visit` records a page visit and optional product ID. The website sends a random browser ID; the API stores only its SHA-256 hash for a unique browser count. `GET /api/analytics` returns the visitor and per-product view totals and requires the admin password. Locally, totals are saved in `data/analytics.json`. On Vercel, the API stores them in `analytics.json` in the configured GitHub data repository, so `GITHUB_TOKEN` must have contents write access. Product views count each visit to a product page; unique visitors count browsers, not verified individual people.
+
 `POST /api/images` accepts an authenticated WebP image up to 3 MiB and stores it in the `pics/` directory of the configured GitHub data repository. It returns a public image URL for the Flutter manager to insert into the catalog.
 
 ## Vercel deployment
